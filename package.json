@@ -1,10 +1,12 @@
 {
   "name": "emma-cloud-router",
   "version": "1.0.0",
+  "type": "module",
   "description": "Secure proxy server for Emma AI Tutor",
   "main": "api/chat.js",
   "scripts": {
-    "start": "node api/chat.js"
+    "start": "node api/chat.js",
+    "test": "node --test test/jarvis_guard.test.js"
   },
   "keywords": [],
   "author": "",

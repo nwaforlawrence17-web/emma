@@ -1,3 +1,5 @@
+import { jarvisGuard, setCorsHeaders } from '../lib/jarvis_guard.js';
+
 const ALLOWED_VOICES = new Set([
   'af_bella',
   'af_sarah',
@@ -8,30 +10,31 @@ const ALLOWED_VOICES = new Set([
 ]);
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Credentials', true);
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,POST');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
-  );
+  setCorsHeaders(res, 'GET,OPTIONS,POST');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
   if (req.method !== 'GET' && req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
+    return res.status(405).json({ error: 'METHOD_NOT_ALLOWED', message: 'Use GET or POST.' });
   }
 
+  let guard = null;
   try {
-    const fallbackKey = Buffer.from(
-      'c2stb3ItdjEtYjg0MTc3Y2M0YTNiZGIwMDRiYzNmMWVhMDQxNTZlMWZkZTBkY2ZjMzhjNzNiN2Y5YzFkMTZiMDcwMTAyZTZkNw==',
-      'base64'
-    ).toString('utf8');
-    const apiKey = (process.env.OPENROUTER_API_KEY || fallbackKey).trim();
+    const source = req.method === 'GET' ? req.query || {} : req.body || {};
+    const statusFlag = String(source.status ?? '').trim().toLowerCase();
+    if (statusFlag === '1' || statusFlag === 'true') {
+      const statusGuard = await jarvisGuard.authorize({
+        req,
+        quotaType: 'status',
+      });
+      if (!statusGuard.ok) {
+        return res.status(statusGuard.status).json(statusGuard.body);
+      }
+      return res.status(200).json(statusGuard.body);
+    }
 
-    const source = req.method === 'GET' ? (req.query || {}) : (req.body || {});
     const rawText = (source.text || source.input || '').toString().trim();
     const rawVoice = (source.voice || 'af_bella').toString().trim();
     const format = source.format === 'pcm' ? 'pcm' : 'mp3';
@@ -43,11 +46,29 @@ export default async function handler(req, res) {
     const voice = ALLOWED_VOICES.has(rawVoice) ? rawVoice : 'af_bella';
     const input = rawText.length > 2500 ? rawText.slice(0, 2500) : rawText;
 
+    guard = await jarvisGuard.authorize({
+      req,
+      quotaType: 'tts',
+      textLength: input.length,
+    });
+    if (!guard.ok) {
+      return res.status(guard.status).json(guard.body);
+    }
+
+    const apiKey = (process.env.OPENROUTER_API_KEY || '').trim();
+    if (!apiKey) {
+      await guard.rollback();
+      return res.status(503).json({
+        error: 'TTS_NOT_CONFIGURED',
+        message: 'OPENROUTER_API_KEY is not configured.',
+      });
+    }
+
     const response = await fetch('https://openrouter.ai/api/v1/audio/speech', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         'HTTP-Referer': 'https://jamb-cbt.app',
         'X-Title': 'JAMB CBT AI Tutor',
       },
@@ -60,6 +81,7 @@ export default async function handler(req, res) {
     });
 
     if (!response.ok) {
+      await guard.rollback();
       const errorText = await response.text();
       console.error('OpenRouter TTS Error:', response.status, errorText);
       return res.status(response.status).json({ error: errorText });
@@ -79,6 +101,9 @@ export default async function handler(req, res) {
     const arrayBuffer = await response.arrayBuffer();
     return res.status(200).send(Buffer.from(arrayBuffer));
   } catch (error) {
+    if (guard?.ok && !res.headersSent) {
+      await guard.rollback();
+    }
     console.error('Emma TTS Error:', error);
     return res.status(500).json({ error: 'TTS failed: ' + (error.message || error) });
   }

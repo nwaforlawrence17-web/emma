@@ -1,52 +1,114 @@
+import { jarvisGuard, setCorsHeaders } from '../lib/jarvis_guard.js';
+
+export const TEXT_MODEL = 'deepseek/deepseek-v4-flash';
+export const VISION_MODEL = 'google/gemma-4-26b-a4b-it';
+const MAX_IMAGES_PER_REQUEST = 1;
+const MAX_IMAGE_DATA_URL_CHARS = 360000; // ~200 KB JPEG base64 + data-URI headroom
+
+export function inspectMessagesForImages(messages) {
+  if (!Array.isArray(messages)) {
+    return { hasImage: false, imageCount: 0, oversized: false };
+  }
+  let imageCount = 0;
+  let oversized = false;
+  for (const msg of messages) {
+    if (!Array.isArray(msg?.content)) continue;
+    for (const part of msg.content) {
+      if (part?.type === 'image_url') {
+        const url = String(part?.image_url?.url || '').trim();
+        if (url) {
+          imageCount += 1;
+          if (url.length > MAX_IMAGE_DATA_URL_CHARS) {
+            oversized = true;
+          }
+        }
+      }
+    }
+  }
+  return {
+    hasImage: imageCount > 0,
+    imageCount,
+    oversized,
+  };
+}
+
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Credentials', true);
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
-  );
+  setCorsHeaders(res, 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  try {
-    const fallbackKey = Buffer.from('c2stb3ItdjEtYjg0MTc3Y2M0YTNiZGIwMDRiYzNmMWVhMDQxNTZlMWZkZTBkY2ZjMzhjNzNiN2Y5YzFkMTZiMDcwMTAyZTZkNw==', 'base64').toString('utf8');
-    const apiKey = (process.env.OPENROUTER_API_KEY || fallbackKey).trim();
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' });
+  }
 
+  let guard = null;
+  try {
     const requestBody = req.body || {};
-    let model = requestBody.model || "google/gemma-4-26b-a4b-it";
-    if (model === "nex-agi/nex-n2-mini" || model === "nex-agi/nex-n2.5-mini") {
-      model = "google/gemma-4-26b-a4b-it";
+    const messages = Array.isArray(requestBody.messages) ? requestBody.messages : [];
+    const imageInfo = inspectMessagesForImages(messages);
+
+    if (imageInfo.imageCount > MAX_IMAGES_PER_REQUEST) {
+      return res.status(400).json({
+        error: 'TOO_MANY_IMAGES',
+        message: 'Only 1 image per message is supported.',
+      });
+    }
+    if (imageInfo.oversized) {
+      return res.status(413).json({
+        error: 'IMAGE_TOO_LARGE',
+        message: 'Image must be compressed under 200 KB before upload.',
+      });
     }
 
+    guard = await jarvisGuard.authorize({
+      req,
+      quotaType: 'turn',
+      hasImage: imageInfo.hasImage,
+    });
+    if (!guard.ok) {
+      return res.status(guard.status).json(guard.body);
+    }
+
+    const apiKey = (process.env.OPENROUTER_API_KEY || '').trim();
+    if (!apiKey) {
+      await guard.rollback();
+      return res.status(503).json({
+        error: 'LLM_NOT_CONFIGURED',
+        message: 'OPENROUTER_API_KEY is not configured.',
+      });
+    }
+
+    // Dual-model routing: vision turns -> Gemma 4 26B A4B, text turns -> DeepSeek V4 Flash
+    const model = imageInfo.hasImage ? VISION_MODEL : TEXT_MODEL;
+
     const payload = {
-      model: model,
-      messages: requestBody.messages || [],
+      model,
+      messages,
       stream: true,
-      max_tokens: requestBody.max_tokens || 600,
-      reasoning: { effort: requestBody.reasoning_effort || "none" }
+      max_tokens: requestBody.max_tokens || (imageInfo.hasImage ? 750 : 600),
+      reasoning: { effort: requestBody.reasoning_effort || 'none' },
     };
 
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         'HTTP-Referer': 'https://jamb-cbt.app',
-        'X-Title': 'JAMB CBT AI Tutor'
+        'X-Title': 'JAMB CBT AI Tutor',
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
     });
 
     if (!response.ok) {
+      await guard.rollback();
       const errorText = await response.text();
-      console.error("OpenRouter API Error:", response.status, errorText);
+      console.error('OpenRouter API Error:', response.status, errorText);
       return res.status(response.status).json({ error: errorText });
     }
 
-    // Set SSE headers for streaming only on success
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -56,7 +118,12 @@ export default async function handler(req, res) {
     }
     res.end();
   } catch (error) {
-    console.error("Emma Proxy Error:", error);
-    return res.status(500).json({ error: "Emma's server is currently down: " + (error.message || error) });
+    if (guard?.ok && !res.headersSent) {
+      await guard.rollback();
+    }
+    console.error('Emma Proxy Error:', error);
+    return res.status(500).json({
+      error: "Emma's server is currently down: " + (error.message || error),
+    });
   }
 }

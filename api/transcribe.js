@@ -1,36 +1,76 @@
+import { jarvisGuard, setCorsHeaders } from '../lib/jarvis_guard.js';
+
+export const SUPPORTED_AUDIO_FORMATS = new Set([
+  'wav',
+  'webm',
+  'm4a',
+  'aac',
+  'mp3',
+  'ogg',
+  'flac',
+  'mp4',
+]);
+
+const MIN_AUDIO_BASE64_CHARS = 1000; // ~750 bytes minimum to avoid billing empty taps
+
+export function normalizeAudioFormat(rawFormat) {
+  const cleaned = (rawFormat || 'wav')
+    .toString()
+    .trim()
+    .toLowerCase()
+    .replace(/^audio\//, '');
+  if (cleaned === 'mp4a' || cleaned === 'x-m4a') return 'm4a';
+  return cleaned;
+}
+
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Credentials', true);
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
-  );
+  setCorsHeaders(res, 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
   if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
+    return res.status(405).json({ error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' });
   }
 
+  let guard = null;
   try {
-    const fallbackKey = Buffer.from(
-      'c2stb3ItdjEtYjg0MTc3Y2M0YTNiZGIwMDRiYzNmMWVhMDQxNTZlMWZkZTBkY2ZjMzhjNzNiN2Y5YzFkMTZiMDcwMTAyZTZkNw==',
-      'base64'
-    ).toString('utf8');
-    const apiKey = (process.env.OPENROUTER_API_KEY || fallbackKey).trim();
-
     const requestBody = req.body || {};
-    const audioData = requestBody.input_audio?.data || requestBody.base64Audio || '';
-    const audioFormat = (requestBody.input_audio?.format || requestBody.format || 'wav')
+    const audioData = (requestBody.input_audio?.data || requestBody.base64Audio || '')
       .toString()
-      .replace(/^audio\//, '')
-      .toLowerCase();
+      .trim();
+    const audioFormat = normalizeAudioFormat(
+      requestBody.input_audio?.format || requestBody.format || 'wav'
+    );
 
     if (!audioData) {
       return res.status(400).json({ error: 'Missing audio payload' });
+    }
+
+    if (!SUPPORTED_AUDIO_FORMATS.has(audioFormat)) {
+      return res.status(400).json({
+        error: 'UNSUPPORTED_AUDIO_FORMAT',
+        message: `Unsupported audio format "${audioFormat}". Supported: wav, webm, m4a, aac, mp3, ogg, flac, mp4.`,
+      });
+    }
+
+    if (audioData.length < MIN_AUDIO_BASE64_CHARS) {
+      return res.status(200).json({ text: '', ttsGrant: null, skippedShortAudio: true });
+    }
+
+    guard = await jarvisGuard.authorize({ req, quotaType: 'transcribe' });
+    if (!guard.ok) {
+      return res.status(guard.status).json(guard.body);
+    }
+
+    const apiKey = (process.env.OPENROUTER_API_KEY || '').trim();
+    if (!apiKey) {
+      await guard.rollback();
+      return res.status(503).json({
+        error: 'STT_NOT_CONFIGURED',
+        message: 'OPENROUTER_API_KEY is not configured.',
+      });
     }
 
     const payload = {
@@ -50,7 +90,7 @@ export default async function handler(req, res) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         'HTTP-Referer': 'https://jamb-cbt.app',
         'X-Title': 'JAMB CBT AI Tutor',
       },
@@ -59,6 +99,7 @@ export default async function handler(req, res) {
 
     const rawText = await response.text();
     if (!response.ok) {
+      await guard.rollback();
       console.error('OpenRouter Transcription Error:', response.status, rawText);
       return res.status(response.status).json({ error: rawText });
     }
@@ -70,12 +111,34 @@ export default async function handler(req, res) {
       parsed = { text: rawText };
     }
 
+    const text = (parsed.text || '').toString().trim();
+    if (!text) {
+      await guard.rollback();
+      return res.status(200).json({ text: '', ttsGrant: null });
+    }
+
+    const ttsGrant = jarvisGuard.mintTtsGrant({
+      deviceId: guard.deviceId,
+      secretSalt: guard.secretSalt,
+    });
+
     return res.status(200).json({
-      text: (parsed.text || '').toString().trim(),
+      text,
+      ttsGrant,
+      quota: {
+        tier: guard.tier,
+        voiceUsed: guard.quota.used,
+        voiceLimit: guard.quota.limit,
+        voiceRemaining: guard.quota.remaining,
+      },
     });
   } catch (error) {
+    if (guard?.ok && !res.headersSent) {
+      await guard.rollback();
+    }
     console.error('Emma Transcribe Error:', error);
-    return res.status(500).json({ error: 'Transcription failed: ' + (error.message || error) });
+    return res.status(500).json({
+      error: 'Transcription failed: ' + (error.message || error),
+    });
   }
 }
-
