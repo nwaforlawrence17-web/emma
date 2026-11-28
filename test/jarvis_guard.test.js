@@ -429,11 +429,12 @@ test('image turns cap at 4/day, report via status, and roll back image slot if t
 });
 
 test('chat and transcribe helpers enforce dual model routing and m4a/aac/webm formats', async () => {
-  const { TEXT_MODEL, VISION_MODEL, inspectMessagesForImages } = await import('../api/chat.js');
+  const { UNIFIED_MODEL, TEXT_MODEL, VISION_MODEL, inspectMessagesForImages } = await import('../api/chat.js');
   const { SUPPORTED_AUDIO_FORMATS, normalizeAudioFormat } = await import('../api/transcribe.js');
 
-  assert.equal(TEXT_MODEL, 'deepseek/deepseek-v4-flash');
-  assert.equal(VISION_MODEL, 'google/gemma-4-26b-a4b-it');
+  assert.equal(UNIFIED_MODEL, 'tencent/hy4-flash');
+  assert.equal(TEXT_MODEL, 'tencent/hy4-flash');
+  assert.equal(VISION_MODEL, 'tencent/hy4-flash');
 
   const textOnly = inspectMessagesForImages([{ role: 'user', content: 'Explain osmosis' }]);
   assert.equal(textOnly.hasImage, false);

@@ -1,7 +1,8 @@
 import { jarvisGuard, setCorsHeaders } from '../lib/jarvis_guard.js';
 
-export const TEXT_MODEL = 'deepseek/deepseek-v4-flash';
-export const VISION_MODEL = 'google/gemma-4-26b-a4b-it';
+export const UNIFIED_MODEL = 'tencent/hy4-flash';
+export const TEXT_MODEL = UNIFIED_MODEL;
+export const VISION_MODEL = UNIFIED_MODEL;
 const MAX_IMAGES_PER_REQUEST = 1;
 const MAX_IMAGE_DATA_URL_CHARS = 360000; // ~200 KB JPEG base64 + data-URI headroom
 
@@ -80,7 +81,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // Dual-model routing: vision turns -> Gemma 4 26B A4B, text turns -> DeepSeek V4 Flash
+    // Unified multimodal routing: both text and vision turns -> Tencent Hy4 Flash
     const model = imageInfo.hasImage ? VISION_MODEL : TEXT_MODEL;
 
     const payload = {
