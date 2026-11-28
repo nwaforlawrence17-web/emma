@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   createJarvisGuard,
   expectedPinForProductKey,
+  signAdminUsageRequest,
   signPaidProof,
   signRequest,
+  verifyAdminUsageRequest,
   watDateKey,
 } from '../lib/jarvis_guard.js';
 
@@ -31,8 +33,18 @@ function createMemoryRedis() {
         store.set(key, String(next));
         return next;
       }
+      if (op === 'INCRBY') {
+        const next = Number(store.get(key) || 0) + Number(arg);
+        store.set(key, String(next));
+        return next;
+      }
       if (op === 'DECR') {
         const next = Number(store.get(key) || 0) - 1;
+        store.set(key, String(next));
+        return next;
+      }
+      if (op === 'DECRBY') {
+        const next = Number(store.get(key) || 0) - Number(arg);
         store.set(key, String(next));
         return next;
       }
@@ -443,26 +455,26 @@ test('chat and transcribe helpers enforce dual model routing and m4a/aac/webm fo
   assert.equal(UNIFIED_MODEL, 'tencent/hy4-flash');
   assert.equal(TEXT_MODEL, 'tencent/hy4-flash');
   assert.equal(VISION_MODEL, 'tencent/hy4-flash');
-  assert.equal(DEFAULT_TEXT_REASONING_EFFORT, 'medium');
+  assert.equal(DEFAULT_TEXT_REASONING_EFFORT, 'none');
   assert.equal(DEFAULT_VISION_REASONING_EFFORT, 'high');
 
   const textPayload = buildChatPayload({}, [{ role: 'user', content: 'Hi' }], { hasImage: false });
   assert.equal(textPayload.model, 'tencent/hy4-flash');
-  assert.deepEqual(textPayload.reasoning, { effort: 'medium', exclude: true });
-  assert.equal(textPayload.max_tokens, 1600);
+  assert.deepEqual(textPayload.reasoning, { effort: 'none' });
+  assert.equal(textPayload.max_tokens, 600);
 
   const visionPayload = buildChatPayload({}, [{ role: 'user', content: 'Solve' }], { hasImage: true });
   assert.equal(visionPayload.model, 'tencent/hy4-flash');
   assert.deepEqual(visionPayload.reasoning, { effort: 'high', exclude: true });
-  assert.equal(visionPayload.max_tokens, 2048);
+  assert.equal(visionPayload.max_tokens, 4096);
 
-  const noThinkPayload = buildChatPayload(
-    { reasoning_effort: 'none' },
-    [{ role: 'user', content: 'Fast' }],
+  const thinkTextPayload = buildChatPayload(
+    { reasoning_effort: 'medium' },
+    [{ role: 'user', content: 'Deep derive' }],
     { hasImage: false },
   );
-  assert.deepEqual(noThinkPayload.reasoning, { effort: 'none' });
-  assert.equal(noThinkPayload.max_tokens, 600);
+  assert.deepEqual(thinkTextPayload.reasoning, { effort: 'medium', exclude: true });
+  assert.equal(thinkTextPayload.max_tokens, 2048);
 
   const textOnly = inspectMessagesForImages([{ role: 'user', content: 'Explain osmosis' }]);
   assert.equal(textOnly.hasImage, false);
@@ -494,6 +506,61 @@ test('chat and transcribe helpers enforce dual model routing and m4a/aac/webm fo
   assert.equal(SUPPORTED_AUDIO_FORMATS.has('aac'), true);
   assert.equal(SUPPORTED_AUDIO_FORMATS.has('wav'), true);
   assert.equal(SUPPORTED_AUDIO_FORMATS.has('webm'), true);
+});
+
+test('global AI stats increment & roll back cleanly and usage HMAC verifies server calls', async () => {
+  const redis = createMemoryRedis();
+  let currentNowMs = Date.UTC(2026, 10, 28, 12, 0, 0);
+  const guard = createJarvisGuard({
+    redisCommand: redis.command,
+    hasRedisConfig: () => true,
+    env: { PIN_SECRET_SALT: SALT },
+    nowFn: () => currentNowMs,
+  });
+  const watDay = watDateKey(currentNowMs);
+
+  const authTurn = await guard.authorize({
+    req: buildReq({ deviceId: DEVICE_A, tier: 'trial', ts: String(currentNowMs) }),
+    quotaType: 'turn',
+    hasImage: true,
+  });
+  assert.equal(authTurn.ok, true);
+  assert.equal(redis.store.get('stats:ai:turns:total'), '1');
+  assert.equal(redis.store.get(`stats:ai:turns:${watDay}`), '1');
+  assert.equal(redis.store.get('stats:ai:images:total'), '1');
+  assert.equal(redis.store.get(`stats:ai:images:${watDay}`), '1');
+
+  await authTurn.rollback();
+  assert.equal(redis.store.get('stats:ai:turns:total'), '0');
+  assert.equal(redis.store.get('stats:ai:images:total'), '0');
+
+  const authVoice = await guard.authorize({
+    req: buildReq({ deviceId: DEVICE_A, tier: 'trial', ts: String(currentNowMs) }),
+    quotaType: 'transcribe',
+  });
+  assert.equal(authVoice.ok, true);
+  assert.equal(redis.store.get('stats:ai:voice:total'), '1');
+  assert.equal(redis.store.get(`stats:ai:voice:${watDay}`), '1');
+
+  const tsStr = String(currentNowMs);
+  const sig = signAdminUsageRequest({ ts: tsStr, secretSalt: SALT });
+  assert.equal(
+    verifyAdminUsageRequest({ ts: tsStr, sig, secretSalt: SALT, nowMs: currentNowMs }),
+    true,
+  );
+  assert.equal(
+    verifyAdminUsageRequest({ ts: tsStr, sig: 'bad', secretSalt: SALT, nowMs: currentNowMs }),
+    false,
+  );
+  assert.equal(
+    verifyAdminUsageRequest({
+      ts: String(currentNowMs - 10 * 60 * 1000),
+      sig,
+      secretSalt: SALT,
+      nowMs: currentNowMs,
+    }),
+    false,
+  );
 });
 
 

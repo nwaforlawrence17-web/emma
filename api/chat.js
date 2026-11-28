@@ -3,7 +3,7 @@ import { jarvisGuard, setCorsHeaders } from '../lib/jarvis_guard.js';
 export const UNIFIED_MODEL = 'tencent/hy4-flash';
 export const TEXT_MODEL = UNIFIED_MODEL;
 export const VISION_MODEL = UNIFIED_MODEL;
-export const DEFAULT_TEXT_REASONING_EFFORT = 'medium';
+export const DEFAULT_TEXT_REASONING_EFFORT = 'none';
 export const DEFAULT_VISION_REASONING_EFFORT = 'high';
 const MAX_IMAGES_PER_REQUEST = 1;
 const MAX_IMAGE_DATA_URL_CHARS = 360000; // ~200 KB JPEG base64 + data-URI headroom
@@ -18,7 +18,7 @@ export function buildChatPayload(requestBody = {}, messages = [], imageInfo = { 
   // Reasoning tokens share OpenRouter's max_tokens budget, so allocate enough
   // headroom when thinking is enabled to avoid truncating the visible answer.
   const defaultMaxTokens = reasoningEnabled
-    ? (hasImage ? 2048 : 1600)
+    ? (hasImage ? 4096 : 2048)
     : (hasImage ? 750 : 600);
 
   return {
