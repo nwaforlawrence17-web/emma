@@ -3,8 +3,34 @@ import { jarvisGuard, setCorsHeaders } from '../lib/jarvis_guard.js';
 export const UNIFIED_MODEL = 'tencent/hy4-flash';
 export const TEXT_MODEL = UNIFIED_MODEL;
 export const VISION_MODEL = UNIFIED_MODEL;
+export const DEFAULT_TEXT_REASONING_EFFORT = 'medium';
+export const DEFAULT_VISION_REASONING_EFFORT = 'high';
 const MAX_IMAGES_PER_REQUEST = 1;
 const MAX_IMAGE_DATA_URL_CHARS = 360000; // ~200 KB JPEG base64 + data-URI headroom
+
+export function buildChatPayload(requestBody = {}, messages = [], imageInfo = { hasImage: false }) {
+  const hasImage = Boolean(imageInfo?.hasImage);
+  const model = hasImage ? VISION_MODEL : TEXT_MODEL;
+  const requestedEffort = String(requestBody?.reasoning_effort || '').trim();
+  const effort = requestedEffort || (hasImage ? DEFAULT_VISION_REASONING_EFFORT : DEFAULT_TEXT_REASONING_EFFORT);
+  const reasoningEnabled = effort !== 'none';
+
+  // Reasoning tokens share OpenRouter's max_tokens budget, so allocate enough
+  // headroom when thinking is enabled to avoid truncating the visible answer.
+  const defaultMaxTokens = reasoningEnabled
+    ? (hasImage ? 2048 : 1600)
+    : (hasImage ? 750 : 600);
+
+  return {
+    model,
+    messages,
+    stream: true,
+    max_tokens: requestBody?.max_tokens || defaultMaxTokens,
+    reasoning: reasoningEnabled
+      ? { effort, exclude: true }
+      : { effort: 'none' },
+  };
+}
 
 export function inspectMessagesForImages(messages) {
   if (!Array.isArray(messages)) {
@@ -81,16 +107,8 @@ export default async function handler(req, res) {
       });
     }
 
-    // Unified multimodal routing: both text and vision turns -> Tencent Hy4 Flash
-    const model = imageInfo.hasImage ? VISION_MODEL : TEXT_MODEL;
-
-    const payload = {
-      model,
-      messages,
-      stream: true,
-      max_tokens: requestBody.max_tokens || (imageInfo.hasImage ? 750 : 600),
-      reasoning: { effort: requestBody.reasoning_effort || 'none' },
-    };
+    // Unified multimodal routing with reasoning mode -> Tencent Hy4 Flash
+    const payload = buildChatPayload(requestBody, messages, imageInfo);
 
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',

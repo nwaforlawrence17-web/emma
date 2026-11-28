@@ -429,12 +429,40 @@ test('image turns cap at 4/day, report via status, and roll back image slot if t
 });
 
 test('chat and transcribe helpers enforce dual model routing and m4a/aac/webm formats', async () => {
-  const { UNIFIED_MODEL, TEXT_MODEL, VISION_MODEL, inspectMessagesForImages } = await import('../api/chat.js');
+  const {
+    UNIFIED_MODEL,
+    TEXT_MODEL,
+    VISION_MODEL,
+    DEFAULT_TEXT_REASONING_EFFORT,
+    DEFAULT_VISION_REASONING_EFFORT,
+    buildChatPayload,
+    inspectMessagesForImages,
+  } = await import('../api/chat.js');
   const { SUPPORTED_AUDIO_FORMATS, normalizeAudioFormat } = await import('../api/transcribe.js');
 
   assert.equal(UNIFIED_MODEL, 'tencent/hy4-flash');
   assert.equal(TEXT_MODEL, 'tencent/hy4-flash');
   assert.equal(VISION_MODEL, 'tencent/hy4-flash');
+  assert.equal(DEFAULT_TEXT_REASONING_EFFORT, 'medium');
+  assert.equal(DEFAULT_VISION_REASONING_EFFORT, 'high');
+
+  const textPayload = buildChatPayload({}, [{ role: 'user', content: 'Hi' }], { hasImage: false });
+  assert.equal(textPayload.model, 'tencent/hy4-flash');
+  assert.deepEqual(textPayload.reasoning, { effort: 'medium', exclude: true });
+  assert.equal(textPayload.max_tokens, 1600);
+
+  const visionPayload = buildChatPayload({}, [{ role: 'user', content: 'Solve' }], { hasImage: true });
+  assert.equal(visionPayload.model, 'tencent/hy4-flash');
+  assert.deepEqual(visionPayload.reasoning, { effort: 'high', exclude: true });
+  assert.equal(visionPayload.max_tokens, 2048);
+
+  const noThinkPayload = buildChatPayload(
+    { reasoning_effort: 'none' },
+    [{ role: 'user', content: 'Fast' }],
+    { hasImage: false },
+  );
+  assert.deepEqual(noThinkPayload.reasoning, { effort: 'none' });
+  assert.equal(noThinkPayload.max_tokens, 600);
 
   const textOnly = inspectMessagesForImages([{ role: 'user', content: 'Explain osmosis' }]);
   assert.equal(textOnly.hasImage, false);
