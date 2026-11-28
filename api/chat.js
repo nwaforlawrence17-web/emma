@@ -8,27 +8,49 @@ export const DEFAULT_VISION_REASONING_EFFORT = 'high';
 const MAX_IMAGES_PER_REQUEST = 1;
 const MAX_IMAGE_DATA_URL_CHARS = 360000; // ~200 KB JPEG base64 + data-URI headroom
 
-export function buildChatPayload(requestBody = {}, messages = [], imageInfo = { hasImage: false }) {
+export function buildChatPayload(
+  requestBody = {},
+  messages = [],
+  imageInfo = { hasImage: false },
+  policy = null
+) {
   const hasImage = Boolean(imageInfo?.hasImage);
   const model = hasImage ? VISION_MODEL : TEXT_MODEL;
-  const requestedEffort = String(requestBody?.reasoning_effort || '').trim();
-  const effort = requestedEffort || (hasImage ? DEFAULT_VISION_REASONING_EFFORT : DEFAULT_TEXT_REASONING_EFFORT);
-  const reasoningEnabled = effort !== 'none';
 
-  // Reasoning tokens share OpenRouter's max_tokens budget, so allocate enough
-  // headroom when thinking is enabled to avoid truncating the visible answer.
-  const defaultMaxTokens = reasoningEnabled
-    ? (hasImage ? 4096 : 2048)
-    : (hasImage ? 750 : 600);
+  let effort;
+  let reasoningEnabled;
+  let defaultMaxTokens;
+  let maxTokens;
+
+  if (policy && typeof policy === 'object') {
+    if (hasImage) {
+      effort = String(policy.imageReasoningEffort || DEFAULT_VISION_REASONING_EFFORT).trim();
+      reasoningEnabled = effort !== 'none';
+      maxTokens = Number(policy.imageMaxTokens || 4096);
+    } else if (policy.thinkingAllowed) {
+      effort = String(policy.textReasoningEffort || 'medium').trim();
+      reasoningEnabled = effort !== 'none';
+      maxTokens = Number(policy.textMaxTokens || 2500);
+    } else {
+      effort = 'none';
+      reasoningEnabled = false;
+      maxTokens = Number(policy.textMaxTokens || 600);
+    }
+  } else {
+    const requestedEffort = String(requestBody?.reasoning_effort || '').trim();
+    effort =
+      requestedEffort || (hasImage ? DEFAULT_VISION_REASONING_EFFORT : DEFAULT_TEXT_REASONING_EFFORT);
+    reasoningEnabled = effort !== 'none';
+    defaultMaxTokens = reasoningEnabled ? (hasImage ? 4096 : 2048) : hasImage ? 750 : 600;
+    maxTokens = requestBody?.max_tokens || defaultMaxTokens;
+  }
 
   return {
     model,
     messages,
     stream: true,
-    max_tokens: requestBody?.max_tokens || defaultMaxTokens,
-    reasoning: reasoningEnabled
-      ? { effort, exclude: true }
-      : { effort: 'none' },
+    max_tokens: maxTokens,
+    reasoning: reasoningEnabled ? { effort, exclude: true } : { effort: 'none' },
   };
 }
 
@@ -107,8 +129,8 @@ export default async function handler(req, res) {
       });
     }
 
-    // Unified multimodal routing with reasoning mode -> Tencent Hy4 Flash
-    const payload = buildChatPayload(requestBody, messages, imageInfo);
+    // Unified multimodal routing with tier-aware reasoning policy -> Tencent Hy4 Flash
+    const payload = buildChatPayload(requestBody, messages, imageInfo, guard);
 
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',

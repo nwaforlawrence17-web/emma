@@ -230,7 +230,7 @@ test('ttsGrant allows multi-sentence TTS playback under 1 voice turn without dou
   assert.equal(v2.quota.used, 2);
 });
 
-test('paid tier rejects forged paid claim without valid PIN/proof and enforces 20 turns / 10 voice when verified', async () => {
+test('paid tier rejects forged paid claim without valid PIN/proof and enforces 20 turns / 7 voice when verified', async () => {
   const redis = createMemoryRedis();
   const nowMs = 1700000000000;
   const guard = createJarvisGuard({
@@ -260,7 +260,7 @@ test('paid tier rejects forged paid claim without valid PIN/proof and enforces 2
     secretSalt: SALT,
   });
 
-  for (let i = 1; i <= 10; i++) {
+  for (let i = 1; i <= 7; i++) {
     const v = await guard.authorize({
       req: buildReq({
         deviceId: DEVICE_B,
@@ -272,9 +272,9 @@ test('paid tier rejects forged paid claim without valid PIN/proof and enforces 2
       quotaType: 'transcribe',
     });
     assert.equal(v.ok, true);
-    assert.equal(v.quota.limit, 10);
+    assert.equal(v.quota.limit, 7);
   }
-  const v11 = await guard.authorize({
+  const v8 = await guard.authorize({
     req: buildReq({
       deviceId: DEVICE_B,
       tier: 'paid',
@@ -284,8 +284,8 @@ test('paid tier rejects forged paid claim without valid PIN/proof and enforces 2
     }),
     quotaType: 'transcribe',
   });
-  assert.equal(v11.ok, false);
-  assert.equal(v11.status, 429);
+  assert.equal(v8.ok, false);
+  assert.equal(v8.status, 429);
 
   for (let i = 1; i <= 20; i++) {
     const t = await guard.authorize({
@@ -361,7 +361,7 @@ test('read-only status check reports voice and turn exhaustion without consuming
   assert.equal(exhausted.body.voice.used, 3);
   assert.equal(exhausted.body.voice.remaining, 0);
   assert.equal(exhausted.body.voiceExhausted, true);
-  assert.match(exhausted.body.voiceLimitMessage, /Daily voice limit reached/);
+  assert.match(exhausted.body.voiceLimitMessage, /Daily (?:online )?voice limit reached/);
 });
 
 test('image turns cap at 4/day, report via status, and roll back image slot if turn limit hits', async () => {
@@ -561,6 +561,125 @@ test('global AI stats increment & roll back cleanly and usage HMAC verifies serv
     }),
     false,
   );
+});
+
+test('₦600 Boost entitlement unlocks 30 turns / 12 voice / 10 images / 20 history / medium text thinking and reverts on expiry', async () => {
+  const { buildChatPayload } = await import('../api/chat.js');
+  const redis = createMemoryRedis();
+  let nowMs = Date.UTC(2026, 10, 28, 14, 0, 0);
+  const guard = createJarvisGuard({
+    redisCommand: redis.command,
+    hasRedisConfig: () => true,
+    env: { PIN_SECRET_SALT: SALT },
+    nowFn: () => nowMs,
+  });
+
+  const validPin = expectedPinForProductKey(PRODUCT_KEY, SALT);
+  redis.store.set(
+    `jarvis:upgrade:${PRODUCT_KEY}`,
+    JSON.stringify({
+      planId: 'boost',
+      productKey: PRODUCT_KEY,
+      turnsLimit: 30,
+      voiceLimit: 12,
+      imageLimit: 10,
+      maxHistory: 20,
+      thinkingAllowed: true,
+      textReasoning: 'medium',
+      textMaxTokens: 2500,
+      imageReasoning: 'high',
+      imageMaxTokens: 4096,
+      expiresAtMs: nowMs + 30 * 24 * 60 * 60 * 1000,
+    }),
+  );
+
+  const statusRes = await guard.authorize({
+    req: buildReq({
+      deviceId: DEVICE_B,
+      tier: 'paid',
+      productKey: PRODUCT_KEY,
+      activationPin: validPin,
+      ts: String(nowMs),
+    }),
+    quotaType: 'status',
+  });
+  assert.equal(statusRes.ok, true);
+  assert.equal(statusRes.body.planTier, 'boost');
+  assert.equal(statusRes.body.thinkingEnabled, true);
+  assert.equal(statusRes.body.maxHistory, 20);
+  assert.equal(statusRes.body.turns.limit, 30);
+  assert.equal(statusRes.body.voice.limit, 12);
+  assert.equal(statusRes.body.images.limit, 10);
+
+  const turnAuth = await guard.authorize({
+    req: buildReq({
+      deviceId: DEVICE_B,
+      tier: 'paid',
+      productKey: PRODUCT_KEY,
+      activationPin: validPin,
+      ts: String(nowMs),
+    }),
+    quotaType: 'turn',
+    hasImage: false,
+  });
+  assert.equal(turnAuth.ok, true);
+  assert.equal(turnAuth.planTier, 'boost');
+  assert.equal(turnAuth.thinkingAllowed, true);
+
+  const boostTextPayload = buildChatPayload(
+    { reasoning_effort: 'none', max_tokens: 9999 },
+    [{ role: 'user', content: 'Solve quadratic equation' }],
+    { hasImage: false },
+    turnAuth,
+  );
+  assert.equal(boostTextPayload.model, 'tencent/hy4-flash');
+  assert.deepEqual(boostTextPayload.reasoning, { effort: 'medium', exclude: true });
+  assert.equal(boostTextPayload.max_tokens, 2500);
+
+  const boostImagePayload = buildChatPayload(
+    {},
+    [{ role: 'user', content: 'Solve photo' }],
+    { hasImage: true },
+    turnAuth,
+  );
+  assert.deepEqual(boostImagePayload.reasoning, { effort: 'high', exclude: true });
+  assert.equal(boostImagePayload.max_tokens, 4096);
+
+  // Standard paid client attempting to spoof reasoning_effort is locked to none / 600
+  const standardTextPayload = buildChatPayload(
+    { reasoning_effort: 'high', max_tokens: 4096 },
+    [{ role: 'user', content: 'Hi' }],
+    { hasImage: false },
+    {
+      thinkingAllowed: false,
+      textReasoningEffort: 'none',
+      textMaxTokens: 600,
+      imageReasoningEffort: 'high',
+      imageMaxTokens: 4096,
+    },
+  );
+  assert.deepEqual(standardTextPayload.reasoning, { effort: 'none' });
+  assert.equal(standardTextPayload.max_tokens, 600);
+
+  // Advance past 30-day expiry -> cleanly reverts to Standard limits (20/7/4, maxHistory 10, no text thinking)
+  nowMs += 31 * 24 * 60 * 60 * 1000;
+  const expiredStatus = await guard.authorize({
+    req: buildReq({
+      deviceId: DEVICE_B,
+      tier: 'paid',
+      productKey: PRODUCT_KEY,
+      activationPin: validPin,
+      ts: String(nowMs),
+    }),
+    quotaType: 'status',
+  });
+  assert.equal(expiredStatus.ok, true);
+  assert.equal(expiredStatus.body.planTier, 'paid');
+  assert.equal(expiredStatus.body.thinkingEnabled, false);
+  assert.equal(expiredStatus.body.maxHistory, 10);
+  assert.equal(expiredStatus.body.turns.limit, 20);
+  assert.equal(expiredStatus.body.voice.limit, 7);
+  assert.equal(expiredStatus.body.images.limit, 4);
 });
 
 
