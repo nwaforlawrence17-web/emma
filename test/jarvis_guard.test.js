@@ -627,7 +627,7 @@ test('₦600 Boost entitlement unlocks 30 turns / 12 voice / 10 images / 20 hist
   assert.equal(turnAuth.thinkingAllowed, true);
 
   const boostTextPayload = buildChatPayload(
-    { reasoning_effort: 'none', max_tokens: 9999 },
+    { max_tokens: 9999 },
     [{ role: 'user', content: 'Solve quadratic equation' }],
     { hasImage: false },
     turnAuth,
@@ -644,6 +644,26 @@ test('₦600 Boost entitlement unlocks 30 turns / 12 voice / 10 images / 20 hist
   );
   assert.deepEqual(boostImagePayload.reasoning, { effort: 'high', exclude: true });
   assert.equal(boostImagePayload.max_tokens, 4096);
+
+  // Boost user can toggle Thinking OFF for fast text replies
+  const boostFastTogglePayload = buildChatPayload(
+    { reasoning_effort: 'none' },
+    [{ role: 'user', content: 'Quick definition' }],
+    { hasImage: false },
+    turnAuth,
+  );
+  assert.deepEqual(boostFastTogglePayload.reasoning, { effort: 'none' });
+  assert.equal(boostFastTogglePayload.max_tokens, 600);
+
+  // Hands-free voiceMode NEVER enables reasoning even when Boost is active
+  const boostVoiceModePayload = buildChatPayload(
+    { voiceMode: true, reasoning_effort: 'high', max_tokens: 350 },
+    [{ role: 'user', content: 'Spoken question' }],
+    { hasImage: false },
+    turnAuth,
+  );
+  assert.deepEqual(boostVoiceModePayload.reasoning, { effort: 'none' });
+  assert.equal(boostVoiceModePayload.max_tokens, 350);
 
   // Standard paid client attempting to spoof reasoning_effort is locked to none / 600
   const standardTextPayload = buildChatPayload(

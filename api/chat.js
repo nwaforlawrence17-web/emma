@@ -15,6 +15,7 @@ export function buildChatPayload(
   policy = null
 ) {
   const hasImage = Boolean(imageInfo?.hasImage);
+  const isVoiceMode = Boolean(requestBody?.voiceMode);
   const model = hasImage ? VISION_MODEL : TEXT_MODEL;
 
   let effort;
@@ -22,15 +23,31 @@ export function buildChatPayload(
   let defaultMaxTokens;
   let maxTokens;
 
-  if (policy && typeof policy === 'object') {
+  // Hands-free voice mode NEVER uses reasoning mode (whether Boost-upgraded or not, online or offline TTS).
+  if (isVoiceMode) {
+    effort = 'none';
+    reasoningEnabled = false;
+    const requestedMax = Number(requestBody?.max_tokens);
+    maxTokens =
+      Number.isFinite(requestedMax) && requestedMax > 0
+        ? Math.min(requestedMax, 600)
+        : 350;
+  } else if (policy && typeof policy === 'object') {
     if (hasImage) {
       effort = String(policy.imageReasoningEffort || DEFAULT_VISION_REASONING_EFFORT).trim();
       reasoningEnabled = effort !== 'none';
       maxTokens = Number(policy.imageMaxTokens || 4096);
     } else if (policy.thinkingAllowed) {
-      effort = String(policy.textReasoningEffort || 'medium').trim();
-      reasoningEnabled = effort !== 'none';
-      maxTokens = Number(policy.textMaxTokens || 2500);
+      const requestedEffort = String(requestBody?.reasoning_effort || '').trim().toLowerCase();
+      if (requestedEffort === 'none') {
+        effort = 'none';
+        reasoningEnabled = false;
+        maxTokens = 600;
+      } else {
+        effort = String(policy.textReasoningEffort || 'medium').trim();
+        reasoningEnabled = effort !== 'none';
+        maxTokens = Number(policy.textMaxTokens || 2500);
+      }
     } else {
       effort = 'none';
       reasoningEnabled = false;
