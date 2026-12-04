@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   createJarvisGuard,
   expectedPinForProductKey,
+  expectedWaecPinForProductKey,
   signAdminUsageRequest,
   signPaidProof,
   signRequest,
@@ -563,7 +564,7 @@ test('global AI stats increment & roll back cleanly and usage HMAC verifies serv
   );
 });
 
-test('₦600 Boost entitlement unlocks 30 turns / 12 voice / 10 images / 20 history / medium text thinking and reverts on expiry', async () => {
+test('30-day Boost entitlement unlocks 30 turns / 12 voice / 10 images / 20 history / medium text thinking and reverts on expiry', async () => {
   const { buildChatPayload } = await import('../api/chat.js');
   const redis = createMemoryRedis();
   let nowMs = Date.UTC(2026, 10, 28, 14, 0, 0);
@@ -701,5 +702,69 @@ test('₦600 Boost entitlement unlocks 30 turns / 12 voice / 10 images / 20 hist
   assert.equal(expiredStatus.body.voice.limit, 7);
   assert.equal(expiredStatus.body.images.limit, 4);
 });
+
+test('paid tier accepts domain-separated WAEC_PIN_V2 activation PINs cleanly', async () => {
+  const redis = createMemoryRedis();
+  const nowMs = Date.UTC(2026, 11, 4, 12, 0, 0);
+  const guard = createJarvisGuard({
+    redisCommand: redis.command,
+    hasRedisConfig: () => true,
+    env: { PIN_SECRET_SALT: SALT },
+    nowFn: () => nowMs,
+  });
+
+  const waecPin = expectedWaecPinForProductKey(PRODUCT_KEY, SALT);
+  assert.notEqual(waecPin, expectedPinForProductKey(PRODUCT_KEY, SALT));
+
+  const res = await guard.authorize({
+    req: buildReq({
+      deviceId: DEVICE_B,
+      tier: 'paid',
+      productKey: PRODUCT_KEY,
+      activationPin: waecPin,
+      ts: String(nowMs),
+    }),
+    quotaType: 'turn',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.tier, 'paid');
+  assert.equal(res.quota.remaining, 19);
+});
+
+test('examinerMode forces reasoning effort none for maximum speed even on Boost + images and detects single-char spam', async () => {
+  const { buildChatPayload, isSingleCharRepetitionSpam, hasSingleCharSpamInMessages } = await import('../api/chat.js');
+
+  const boostPolicy = {
+    thinkingAllowed: true,
+    textReasoningEffort: 'medium',
+    textMaxTokens: 2500,
+    imageReasoningEffort: 'high',
+    imageMaxTokens: 4096,
+  };
+
+  const examinerTextPayload = buildChatPayload(
+    { examinerMode: true, max_tokens: 4096 },
+    [{ role: 'user', content: 'A'.repeat(30) + ' valid essay text' }],
+    { hasImage: false },
+    boostPolicy,
+  );
+  assert.deepEqual(examinerTextPayload.reasoning, { effort: 'none' });
+  assert.equal(examinerTextPayload.max_tokens, 4096);
+
+  const examinerImagePayload = buildChatPayload(
+    { examinerMode: true, max_tokens: 4096 },
+    [{ role: 'user', content: 'Check photo' }],
+    { hasImage: true },
+    boostPolicy,
+  );
+  assert.deepEqual(examinerImagePayload.reasoning, { effort: 'none' });
+  assert.equal(examinerImagePayload.max_tokens, 4096);
+
+  assert.equal(isSingleCharRepetitionSpam('z'.repeat(65)), true);
+  assert.equal(isSingleCharRepetitionSpam('The state is an organized political community. '.repeat(150)), false);
+  assert.equal(hasSingleCharSpamInMessages([{ role: 'user', content: 'x'.repeat(70) }]), true);
+  assert.equal(hasSingleCharSpamInMessages([{ role: 'user', content: 'Long well-structured WAEC essay answer. '.repeat(200) }]), false);
+});
+
 
 

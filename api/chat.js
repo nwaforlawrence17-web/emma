@@ -16,6 +16,7 @@ export function buildChatPayload(
 ) {
   const hasImage = Boolean(imageInfo?.hasImage);
   const isVoiceMode = Boolean(requestBody?.voiceMode);
+  const isExaminerMode = Boolean(requestBody?.examinerMode);
   const model = hasImage ? VISION_MODEL : TEXT_MODEL;
 
   let effort;
@@ -23,8 +24,17 @@ export function buildChatPayload(
   let defaultMaxTokens;
   let maxTokens;
 
-  // Hands-free voice mode NEVER uses reasoning mode (whether Boost-upgraded or not, online or offline TTS).
-  if (isVoiceMode) {
+  // Chief Examiner compares rubric/marking points against student answers at maximum speed
+  // with reasoning disabled regardless of Boost tier or attached working sheets.
+  if (isExaminerMode) {
+    effort = 'none';
+    reasoningEnabled = false;
+    const requestedMax = Number(requestBody?.max_tokens);
+    maxTokens =
+      Number.isFinite(requestedMax) && requestedMax > 0
+        ? Math.min(requestedMax, 4096)
+        : 4096;
+  } else if (isVoiceMode) {
     effort = 'none';
     reasoningEnabled = false;
     const requestedMax = Number(requestBody?.max_tokens);
@@ -98,6 +108,44 @@ export function inspectMessagesForImages(messages) {
   };
 }
 
+export function isSingleCharRepetitionSpam(text) {
+  const compact = String(text || '').replace(/\s+/g, '');
+  if (!compact) return false;
+  if (/(\S)\1{59,}/u.test(compact)) {
+    return true;
+  }
+  if (compact.length >= 60) {
+    const counts = new Map();
+    let maxCount = 0;
+    for (const ch of compact) {
+      const next = (counts.get(ch) || 0) + 1;
+      counts.set(ch, next);
+      if (next > maxCount) maxCount = next;
+    }
+    if (maxCount / compact.length >= 0.9) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasSingleCharSpamInMessages(messages) {
+  if (!Array.isArray(messages)) return false;
+  for (const msg of messages) {
+    if (msg?.role !== 'user') continue;
+    if (typeof msg?.content === 'string') {
+      if (isSingleCharRepetitionSpam(msg.content)) return true;
+    } else if (Array.isArray(msg?.content)) {
+      for (const part of msg.content) {
+        if (part?.type === 'text' && isSingleCharRepetitionSpam(part?.text)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export default async function handler(req, res) {
   setCorsHeaders(res, 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
 
@@ -114,6 +162,13 @@ export default async function handler(req, res) {
     const requestBody = req.body || {};
     const messages = Array.isArray(requestBody.messages) ? requestBody.messages : [];
     const imageInfo = inspectMessagesForImages(messages);
+
+    if (requestBody?.examinerMode && hasSingleCharSpamInMessages(messages)) {
+      return res.status(400).json({
+        error: 'SPAM_INPUT_REJECTED',
+        message: 'Answer appears to repeat a single character continuously. Please enter a real answer.',
+      });
+    }
 
     if (imageInfo.imageCount > MAX_IMAGES_PER_REQUEST) {
       return res.status(400).json({

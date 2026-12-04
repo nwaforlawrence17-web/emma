@@ -1,3 +1,14 @@
 {
-  "name": "emma"
+  "name": "emma",
+  "functions": {
+    "api/chat.js": {
+      "maxDuration": 60
+    },
+    "api/transcribe.js": {
+      "maxDuration": 30
+    },
+    "api/tts.js": {
+      "maxDuration": 30
+    }
+  }
 }
